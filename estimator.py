@@ -1,5 +1,11 @@
 import math
 
+def round_expected_rows(value):
+    if value <= 0:
+        return 0
+    return max(1, math.floor(value + 0.5))
+
+
 def get_table_data(schema, table_name):
     for table in schema["schema"]["tables"]:
         if table["name"] == table_name:
@@ -18,14 +24,14 @@ def estimate_equality_selection(table_data, attribute_data):
     if attribute_data["unique"]:
         estimated_rows = 1
     else:
-        estimated_rows = math.ceil(table_data["rowCount"] / attribute_data["distinctValues"])
+        estimated_rows = round_expected_rows(table_data["rowCount"] / attribute_data["distinctValues"])
 
     estimated_blocks = math.ceil(estimated_rows / table_data["rowsPerBlock"])
 
     return estimated_rows, estimated_blocks
 
-def estimate_linear_scan_cost(table_data, stop_after_first=False):
-    if stop_after_first:
+def estimate_linear_scan_cost(table_data, unique_equality=False):
+    if unique_equality:
         return math.ceil(table_data["blockCount"] / 2)
 
     return table_data["blockCount"]
@@ -45,17 +51,23 @@ def find_indexes(table_data, attribute_name, operator):
 def estimate_hash_index_cost(estimated_rows):
     return 1.2 + estimated_rows
 
+def effective_b_plus_tree_height(index):
+    if index.get("internalNodesInMemory", False):
+        return 1
+
+    return index["treeHeight"]
+
 def estimate_b_plus_tree_cost(index, estimated_rows, estimated_blocks, operator="="):
     if index["clustered"]:
         if operator in ["<", "<="]:
             return estimated_blocks
 
-        return index["treeHeight"] + estimated_blocks
+        return effective_b_plus_tree_height(index) + estimated_blocks
 
     if operator in ["<", "<="]:
         return estimated_rows
 
-    return index["treeHeight"] + estimated_rows
+    return effective_b_plus_tree_height(index) + estimated_rows
 
 def choose_best_access_method(linear_scan_cost, hash_cost, b_plus_tree_cost):
 
@@ -72,14 +84,62 @@ def choose_best_access_method(linear_scan_cost, hash_cost, b_plus_tree_cost):
 
     return best_method, best_cost
 
-def estimate_comparison_selection(table_data):
-    estimated_rows = math.ceil(table_data["rowCount"] / 2)
+def estimate_range_selectivity(condition, attribute_data):
+    minimum = attribute_data.get("min", attribute_data.get("minValue"))
+    maximum = attribute_data.get("max", attribute_data.get("maxValue"))
+
+    try:
+        compared_value = float(condition["right"])
+        minimum = float(minimum)
+        maximum = float(maximum)
+        distinct_values = int(attribute_data["distinctValues"])
+    except (TypeError, ValueError):
+        return None
+
+    if distinct_values <= 0 or maximum < minimum:
+        return None
+
+    operator = condition["operator"]
+    if maximum == minimum:
+        comparisons = {
+            "<": minimum < compared_value,
+            "<=": minimum <= compared_value,
+            ">": minimum > compared_value,
+            ">=": minimum >= compared_value,
+        }
+        return 1 if comparisons[operator] else 0
+
+    position = (
+        (compared_value - minimum)
+        / (maximum - minimum)
+        * (distinct_values - 1)
+    )
+    if operator == "<":
+        matching_values = position
+    elif operator == "<=":
+        matching_values = position + 1
+    elif operator == ">":
+        matching_values = (distinct_values - 1) - position
+    else:
+        matching_values = distinct_values - position
+
+    matching_values = max(0, min(distinct_values, matching_values))
+    return matching_values / distinct_values
+
+
+def estimate_comparison_selection(table_data, attribute_data, condition):
+    selectivity = estimate_range_selectivity(condition, attribute_data)
+    if selectivity is None:
+        # Bez min/max podataka pretpostavlja se da prolazi polovina redova.
+        selectivity = 0.5
+
+    estimated_rows = round_expected_rows(table_data["rowCount"] * selectivity)
     estimated_blocks = math.ceil(estimated_rows / table_data["rowsPerBlock"])
 
     return estimated_rows, estimated_blocks
 
 def estimate_inequality_selection(table_data, attribute_data):
-    equal_rows = math.ceil(table_data["rowCount"] / attribute_data["distinctValues"])
+    equal_rows = round_expected_rows(table_data["rowCount"] / attribute_data["distinctValues"])
     estimated_rows = table_data["rowCount"] - equal_rows
     estimated_blocks = math.ceil(estimated_rows / table_data["rowsPerBlock"])
 
@@ -97,7 +157,8 @@ def estimate_condition_selectivity(condition, attribute_data, row_count=None):
         return 1 - 1 / attribute_data["distinctValues"]
 
     if operator in ["<", ">", "<=", ">="]:
-        return 0.5
+        selectivity = estimate_range_selectivity(condition, attribute_data)
+        return 0.5 if selectivity is None else selectivity
 
     return 1
 
@@ -110,7 +171,7 @@ def estimate_combined_selection(table_data, conditions):
         condition_selectivity = estimate_condition_selectivity(condition, attribute_data, table_data["rowCount"])
         combined_selectivity *= condition_selectivity
 
-    estimated_rows = math.ceil(table_data["rowCount"] * combined_selectivity)
+    estimated_rows = round_expected_rows(table_data["rowCount"] * combined_selectivity)
     estimated_blocks = math.ceil(estimated_rows / table_data["rowsPerBlock"])
 
     return estimated_rows, estimated_blocks, combined_selectivity
@@ -123,12 +184,14 @@ def estimate_single_condition_access(table_data, attribute_data, condition):
     elif operator == "!=":
         estimated_rows, estimated_blocks = estimate_inequality_selection(table_data, attribute_data)
     elif operator in ["<", ">", "<=", ">="]:
-        estimated_rows, estimated_blocks = estimate_comparison_selection(table_data)
+        estimated_rows, estimated_blocks = estimate_comparison_selection(
+            table_data, attribute_data, condition
+        )
     else:
         return None
 
-    stop_after_first = operator == "=" and attribute_data["unique"]
-    linear_scan_cost = estimate_linear_scan_cost(table_data, stop_after_first)
+    unique_equality = operator == "=" and attribute_data["unique"]
+    linear_scan_cost = estimate_linear_scan_cost(table_data, unique_equality)
     found_indexes = find_indexes(table_data, attribute_data["name"], operator)
 
     hash_cost = None
@@ -178,7 +241,7 @@ def estimate_conditions_result(table_data, conditions):
             condition, attribute_data, table_data["rowCount"]
         )
 
-    rows = max(1, math.ceil(table_data["rowCount"] * selectivity))
+    rows = round_expected_rows(table_data["rowCount"] * selectivity)
     blocks = math.ceil(rows / table_data["rowsPerBlock"])
     return rows, blocks
 
@@ -288,10 +351,13 @@ def choose_table_access(table_data, conditions):
 
 def estimate_join_size(left_rows, right_rows, left_distinct, right_distinct):
     """Procena ekvi-spajanja na osnovu broja razlicitih vrednosti."""
+    if left_rows == 0 or right_rows == 0:
+        return 0
+
     if left_distinct <= 0 or right_distinct <= 0:
         raise ValueError("Broj razlicitih vrednosti mora biti veci od nule.")
 
-    return math.ceil((left_rows * right_rows) / max(left_distinct, right_distinct))
+    return round_expected_rows((left_rows * right_rows) / max(left_distinct, right_distinct))
 
 def estimate_nested_loop_join_cost(outer_rows, outer_blocks, inner_blocks):
     return outer_blocks + outer_rows * inner_blocks
@@ -315,7 +381,7 @@ def estimate_join_index_lookup_cost(
     if unique_lookup:
         matching_rows = 1
     else:
-        matching_rows = math.ceil(
+        matching_rows = round_expected_rows(
             inner_table_data["rowCount"]
             / min(inner_table_data["rowCount"], combined_distinct)
         )
@@ -326,9 +392,9 @@ def estimate_join_index_lookup_cost(
 
     if index["type"] == "B_PLUS_TREE":
         if index["clustered"]:
-            return index["treeHeight"] + matching_blocks
+            return effective_b_plus_tree_height(index) + matching_blocks
 
-        return index["treeHeight"] + matching_rows
+        return effective_b_plus_tree_height(index) + matching_rows
 
     return None
 
@@ -341,7 +407,7 @@ def estimate_external_sort_cost(blocks, buffer_blocks, buffer_blocks_per_run=1):
         return 0
 
     if blocks <= buffer_blocks:
-        return blocks
+        return 0
 
     if buffer_blocks < 3:
         return math.inf

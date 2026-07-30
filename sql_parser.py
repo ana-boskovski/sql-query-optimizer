@@ -65,6 +65,39 @@ def parse_order_by(order_by_part):
 
     return attribute, direction
 
+def parse_from_tables(from_part):
+    tables = []
+    aliases = {}
+
+    for table_entry in from_part.split(","):
+        parts = table_entry.strip().split()
+        table_name = parts[0]
+
+        if len(parts) == 1:
+            alias = table_name
+        elif len(parts) == 2:
+            alias = parts[1]
+        else:
+            alias = parts[2]
+
+        tables.append(table_name)
+        aliases[table_name] = table_name
+        aliases[table_name.lower()] = table_name
+        aliases[alias] = table_name
+        aliases[alias.lower()] = table_name
+
+    return tables, aliases
+
+
+def normalize_qualified_name(value, aliases):
+    if "." not in value:
+        return value
+
+    qualifier, attribute = value.split(".", 1)
+    table_name = aliases.get(qualifier, aliases.get(qualifier.lower(), qualifier))
+    return table_name + "." + attribute
+
+
 def parse_sql(sql):
 
     sql = sql.strip()
@@ -90,9 +123,12 @@ def parse_sql(sql):
         from_part = sql[from_pos + len("FROM"):order_by_pos].strip()
     else:
         from_part = sql[from_pos + len("FROM"):].strip()
-    from_tables = []
-    for table in from_part.split(","):
-        from_tables.append(table.strip())
+    from_tables, aliases = parse_from_tables(from_part)
+
+    select_attributes = [
+        normalize_qualified_name(attribute, aliases)
+        for attribute in select_attributes
+    ]
 
     if where_pos != -1 and order_by_pos != -1:
         where_part = sql[where_pos + len("WHERE"):order_by_pos].strip()
@@ -119,10 +155,22 @@ def parse_sql(sql):
         order_by_attr = None
         order_by_direction = None
 
+    for condition in where_cond:
+        condition["left"] = normalize_qualified_name(
+            condition["left"], aliases
+        )
+        condition["right"] = normalize_qualified_name(
+            condition["right"], aliases
+        )
+
+    if order_by_attr is not None:
+        order_by_attr = normalize_qualified_name(order_by_attr, aliases)
+
     return {
         "select": select_attributes,
         "from": from_tables,
         "where": where_cond,
         "order_by": order_by_attr,
-        "order_by_direction": order_by_direction
+        "order_by_direction": order_by_direction,
+        "aliases": aliases
     }

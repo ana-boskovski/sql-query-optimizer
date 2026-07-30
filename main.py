@@ -1,7 +1,13 @@
+import math
+
 from schema_loader import load_schema
 from sql_parser import parse_sql
 from query_analyzer import build_join_edges, classify_conditions, get_table_attributes, group_selection_conditions
 from optimizer import choose_complete_plan
+
+
+def display_cost(value):
+    return math.floor(value + 0.5)
 
 
 def print_operation(number, operation):
@@ -29,10 +35,10 @@ def print_operation(number, operation):
     print("Algoritam:", operation["algorithm"])
     print(
         "Cena:",
-        operation["cost"],
-        "(" + str(operation["algorithm_cost"]),
+        display_cost(operation["cost"]),
+        "(" + str(display_cost(operation["algorithm_cost"])),
         "+",
-        str(operation["materialization_cost"]),
+        str(display_cost(operation["materialization_cost"])),
         "materijalizacija)",
     )
 
@@ -64,7 +70,7 @@ def main():
     for number, operation in enumerate(plan["operations"], start=1):
         print_operation(number, operation)
 
-    print("\nUkupna cena:", plan["cost"], "blok transfera")
+    print("\nUkupna cena:", display_cost(plan["cost"]), "blok transfera")
 
 
 if __name__ == "__main__":
