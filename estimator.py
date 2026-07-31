@@ -3,7 +3,7 @@ import math
 def round_expected_rows(value):
     if value <= 0:
         return 0
-    return max(1, math.floor(value + 0.5))
+    return max(1, round(value))
 
 
 def get_table_data(schema, table_name):
@@ -359,7 +359,12 @@ def estimate_join_size(left_rows, right_rows, left_distinct, right_distinct):
 
     return round_expected_rows((left_rows * right_rows) / max(left_distinct, right_distinct))
 
-def estimate_nested_loop_join_cost(outer_rows, outer_blocks, inner_blocks):
+def estimate_nested_loop_join_cost(
+    outer_rows, outer_blocks, inner_blocks, buffer_blocks
+):
+    if inner_blocks <= buffer_blocks:
+        return outer_blocks + inner_blocks
+
     return outer_blocks + outer_rows * inner_blocks
 
 

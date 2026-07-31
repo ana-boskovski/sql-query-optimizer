@@ -1,5 +1,5 @@
 import copy
-import itertools
+from itertools import permutations
 import math
 from estimator import choose_table_access,estimate_combined_selection,estimate_condition_selectivity,estimate_external_sort_cost,estimate_index_nested_loop_cost,estimate_join_index_lookup_cost,estimate_join_size,estimate_nested_loop_join_cost,get_attribute_data,get_table_data
 
@@ -84,23 +84,25 @@ def access_order(table_data, access, has_conditions):
     return None, None
 
 
-def plan_label(plan):
-    if len(plan["tables"]) == 1:
-        table_name = next(iter(plan["tables"]))
-        if plan.get("selection_conditions"):
+def input_label(input_data):
+    if len(input_data["tables"]) == 1:
+        table_name = next(iter(input_data["tables"]))
+        if input_data.get("selection_conditions"):
             return table_name + " (nakon selekcije)"
         return table_name
 
-    return "medjurezultat[" + " JOIN ".join(plan["order"]) + "]"
+    return "medjurezultat[" + " JOIN ".join(input_data["order"]) + "]"
 
 
 def build_base_plan(schema, table_name, conditions):
     table_data = get_table_data(schema, table_name)
+    rows_per_block = table_data["rowsPerBlock"]
 
     if conditions:
-        rows, blocks, selectivity = estimate_combined_selection(
+        rows, _, selectivity = estimate_combined_selection(
             table_data, conditions
         )
+        blocks = math.ceil(rows / rows_per_block)
         access = choose_table_access(table_data, conditions)
         materialization_cost = blocks
         operation_cost = access["cost"] + materialization_cost
@@ -137,7 +139,7 @@ def build_base_plan(schema, table_name, conditions):
         "order": [table_name],
         "rows": rows,
         "blocks": blocks,
-        "rows_per_block": table_data["rowsPerBlock"],
+        "rows_per_block": rows_per_block,
         "distinct_values": initial_distinct_values(
             table_data, rows, conditions
         ),
@@ -149,54 +151,54 @@ def build_base_plan(schema, table_name, conditions):
     }
 
 
-def find_connecting_edges(join_edges, joined_tables, new_table):
+def find_connecting_join_conditions(join_conditions, joined_tables, added_table_name):
     connecting = []
 
-    for edge in join_edges:
-        if edge["left_table"] in joined_tables and edge["right_table"] == new_table:
-            connecting.append(edge)
-        elif edge["right_table"] in joined_tables and edge["left_table"] == new_table:
-            connecting.append(edge)
+    for join_condition in join_conditions:
+        if join_condition["left_table"] in joined_tables and join_condition["right_table"] == added_table_name:
+            connecting.append(join_condition)
+        elif join_condition["right_table"] in joined_tables and join_condition["left_table"] == added_table_name:
+            connecting.append(join_condition)
 
     return connecting
 
 
-def orient_edge(edge, joined_tables, new_table):
-    if edge["left_table"] in joined_tables and edge["right_table"] == new_table:
+def orient_join_condition(join_condition, joined_tables, added_table_name):
+    if join_condition["left_table"] in joined_tables and join_condition["right_table"] == added_table_name:
         return (
-            edge["left_table"],
-            edge["left_attribute"],
-            edge["right_table"],
-            edge["right_attribute"],
+            join_condition["left_table"],
+            join_condition["left_attribute"],
+            join_condition["right_table"],
+            join_condition["right_attribute"],
         )
 
     return (
-        edge["right_table"],
-        edge["right_attribute"],
-        edge["left_table"],
-        edge["left_attribute"],
+        join_condition["right_table"],
+        join_condition["right_attribute"],
+        join_condition["left_table"],
+        join_condition["left_attribute"],
     )
 
 
-def estimate_result_rows(left_plan, right_plan, connecting_edges, new_table):
-    edge = connecting_edges[0]
+def estimate_result_rows(left_input, right_input, connecting_join_conditions, added_table_name):
+    join_condition = connecting_join_conditions[0]
 
-    if edge["operator"] == "=":
-        left_table, left_attribute, right_table, right_attribute = orient_edge(
-            edge, left_plan["tables"], new_table
+    if join_condition["operator"] == "=":
+        left_table, left_attribute, right_table, right_attribute = orient_join_condition(
+            join_condition, left_input["tables"], added_table_name
         )
         left_name = qualified_name(left_table, left_attribute)
         right_name = qualified_name(right_table, right_attribute)
         return estimate_join_size(
-            left_plan["rows"],
-            right_plan["rows"],
-            left_plan["distinct_values"][left_name],
-            right_plan["distinct_values"][right_name],
+            left_input["rows"],
+            right_input["rows"],
+            left_input["distinct_values"][left_name],
+            right_input["distinct_values"][right_name],
         )
 
     # Prezentacije ne daju formulu za velicinu nejednakosnog spoja.
     # Zato koristimo sigurnu gornju granicu: kartezijanski proizvod.
-    return left_plan["rows"] * right_plan["rows"]
+    return left_input["rows"] * right_input["rows"]
 
 
 def calculate_sort_cost(blocks, buffer_blocks):
@@ -282,20 +284,22 @@ def find_join_indexes(table_data, join_attribute, selection_conditions):
 
 
 def join_candidates(
-    schema, left_plan, right_plan, edge, new_table, buffer_blocks
+    schema, left_input, right_input, join_condition, buffer_blocks
 ):
-    left_table, left_attribute, right_table, right_attribute = orient_edge(
-        edge, left_plan["tables"], new_table
+    added_table_name = next(iter(right_input["tables"]))
+
+    left_table, left_attribute, right_table, right_attribute = orient_join_condition(
+        join_condition, left_input["tables"], added_table_name
     )
     candidates = []
-    left_label = plan_label(left_plan)
-    right_label = plan_label(right_plan)
+    left_label = input_label(left_input)
+    right_label = input_label(right_input)
 
     left_outer_cost = estimate_nested_loop_join_cost(
-        left_plan["rows"], left_plan["blocks"], right_plan["blocks"]
+        left_input["rows"], left_input["blocks"], right_input["blocks"], buffer_blocks
     )
     right_outer_cost = estimate_nested_loop_join_cost(
-        right_plan["rows"], right_plan["blocks"], left_plan["blocks"]
+        right_input["rows"], right_input["blocks"], left_input["blocks"], buffer_blocks
     )
     candidates.append(
         {
@@ -307,12 +311,12 @@ def join_candidates(
     )
 
     if buffer_blocks >= 3:
-        left_block_cost = left_plan["blocks"] + math.ceil(
-            left_plan["blocks"] / (buffer_blocks - 2)
-        ) * right_plan["blocks"]
-        right_block_cost = right_plan["blocks"] + math.ceil(
-            right_plan["blocks"] / (buffer_blocks - 2)
-        ) * left_plan["blocks"]
+        left_block_cost = left_input["blocks"] + math.ceil(
+            left_input["blocks"] / (buffer_blocks - 2)
+        ) * right_input["blocks"]
+        right_block_cost = right_input["blocks"] + math.ceil(
+            right_input["blocks"] / (buffer_blocks - 2)
+        ) * left_input["blocks"]
         candidates.append(
             {
                 "algorithm": "BLOCK_NESTED_LOOP_JOIN",
@@ -322,13 +326,13 @@ def join_candidates(
             }
         )
 
-    if edge["operator"] == "=":
+    if join_condition["operator"] == "=":
         right_table_data = get_table_data(schema, right_table)
         right_attribute_data = get_attribute_data(right_table_data, right_attribute)
         indexes = find_join_indexes(
             right_table_data,
             right_attribute,
-            right_plan["selection_conditions"],
+            right_input["selection_conditions"],
         )
 
         for index, index_attributes in indexes:
@@ -339,7 +343,7 @@ def join_candidates(
                 index_attributes,
             )
             cost = estimate_index_nested_loop_cost(
-                left_plan["rows"], left_plan["blocks"], lookup_cost
+                left_input["rows"], left_input["blocks"], lookup_cost
             )
             candidates.append(
                 {
@@ -350,9 +354,9 @@ def join_candidates(
                     "index": index["name"],
                     "index_attributes": index_attributes,
                     "absorbs_inner_selection": bool(
-                        right_plan["selection_conditions"]
+                        right_input["selection_conditions"]
                     ),
-                    "inner_selection_conditions": right_plan[
+                    "inner_selection_conditions": right_input[
                         "selection_conditions"
                     ],
                 }
@@ -362,32 +366,32 @@ def join_candidates(
             left_name = qualified_name(left_table, left_attribute)
             right_name = qualified_name(right_table, right_attribute)
             left_is_sorted = (
-                left_plan["sorted_on"] == left_name
-                and left_plan["sorted_direction"] == "ASC"
+                left_input["sorted_on"] == left_name
+                and left_input["sorted_direction"] == "ASC"
             )
             right_is_sorted = (
-                right_plan["sorted_on"] == right_name
-                and right_plan["sorted_direction"] == "ASC"
+                right_input["sorted_on"] == right_name
+                and right_input["sorted_direction"] == "ASC"
             )
             left_sort_cost = (
                 0
                 if left_is_sorted
                 else calculate_sort_cost(
-                    left_plan["blocks"], buffer_blocks
+                    left_input["blocks"], buffer_blocks
                 )
             )
             right_sort_cost = (
                 0
                 if right_is_sorted
                 else calculate_sort_cost(
-                    right_plan["blocks"], buffer_blocks
+                    right_input["blocks"], buffer_blocks
                 )
             )
             merge_cost = (
                 left_sort_cost
                 + right_sort_cost
-                + left_plan["blocks"]
-                + right_plan["blocks"]
+                + left_input["blocks"]
+                + right_input["blocks"]
             )
 
             if not math.isinf(merge_cost):
@@ -403,7 +407,7 @@ def join_candidates(
                 )
 
         hash_details = hash_join_details(
-            left_plan["blocks"], right_plan["blocks"], buffer_blocks
+            left_input["blocks"], right_input["blocks"], buffer_blocks
         )
         if hash_details is not None:
             candidates.append(
@@ -413,10 +417,10 @@ def join_candidates(
                     "partitions": hash_details["partitions"],
                     "recursive": hash_details["recursive"],
                     "build": left_label
-                    if left_plan["blocks"] <= right_plan["blocks"]
+                    if left_input["blocks"] <= right_input["blocks"]
                     else right_label,
                     "probe": right_label
-                    if left_plan["blocks"] <= right_plan["blocks"]
+                    if left_input["blocks"] <= right_input["blocks"]
                     else left_label,
                 }
             )
@@ -425,92 +429,99 @@ def join_candidates(
 
 
 
-def find_edges_between_plans(join_edges, left_tables, right_tables):
-    return [edge for edge in join_edges if (edge["left_table"] in left_tables and edge["right_table"] in right_tables) or (edge["right_table"] in left_tables and edge["left_table"] in right_tables)]
+def find_join_conditions_between_inputs(join_conditions, left_tables, right_tables):
+    return [join_condition for join_condition in join_conditions if (join_condition["left_table"] in left_tables and join_condition["right_table"] in right_tables) or (join_condition["right_table"] in left_tables and join_condition["left_table"] in right_tables)]
 
 
-def orient_edge_between_plans(edge, left_tables, right_tables):
-    if edge["left_table"] in left_tables and edge["right_table"] in right_tables:
-        return edge["left_table"], edge["left_attribute"], edge["right_table"], edge["right_attribute"]
-    return edge["right_table"], edge["right_attribute"], edge["left_table"], edge["left_attribute"]
+def orient_join_condition_between_inputs(join_condition, left_tables, right_tables):
+    if join_condition["left_table"] in left_tables and join_condition["right_table"] in right_tables:
+        return join_condition["left_table"], join_condition["left_attribute"], join_condition["right_table"], join_condition["right_attribute"]
+    return join_condition["right_table"], join_condition["right_attribute"], join_condition["left_table"], join_condition["left_attribute"]
 
 
-def intermediate_join_candidates(left_plan, right_plan, edge, buffer_blocks):
-    left_label = plan_label(left_plan)
-    right_label = plan_label(right_plan)
+def intermediate_join_candidates(left_input, right_input, join_condition, buffer_blocks):
+    left_label = input_label(left_input)
+    right_label = input_label(right_input)
     candidates = []
-    left_outer_cost = estimate_nested_loop_join_cost(left_plan["rows"], left_plan["blocks"], right_plan["blocks"])
-    right_outer_cost = estimate_nested_loop_join_cost(right_plan["rows"], right_plan["blocks"], left_plan["blocks"])
+    left_outer_cost = estimate_nested_loop_join_cost(
+        left_input["rows"], left_input["blocks"], right_input["blocks"], buffer_blocks
+    )
+    right_outer_cost = estimate_nested_loop_join_cost(
+        right_input["rows"],
+        right_input["blocks"],
+        left_input["blocks"],
+        buffer_blocks,
+    )
     candidates.append({"algorithm": "NESTED_LOOP_JOIN", "algorithm_cost": min(left_outer_cost, right_outer_cost), "outer": left_label if left_outer_cost <= right_outer_cost else right_label, "inner": right_label if left_outer_cost <= right_outer_cost else left_label})
 
     if buffer_blocks >= 3:
-        left_block_cost = left_plan["blocks"] + math.ceil(left_plan["blocks"] / (buffer_blocks - 2)) * right_plan["blocks"]
-        right_block_cost = right_plan["blocks"] + math.ceil(right_plan["blocks"] / (buffer_blocks - 2)) * left_plan["blocks"]
+        left_block_cost = left_input["blocks"] + math.ceil(left_input["blocks"] / (buffer_blocks - 2)) * right_input["blocks"]
+        right_block_cost = right_input["blocks"] + math.ceil(right_input["blocks"] / (buffer_blocks - 2)) * left_input["blocks"]
         candidates.append({"algorithm": "BLOCK_NESTED_LOOP_JOIN", "algorithm_cost": min(left_block_cost, right_block_cost), "outer": left_label if left_block_cost <= right_block_cost else right_label, "inner": right_label if left_block_cost <= right_block_cost else left_label})
 
-    if edge["operator"] != "=":
+    if join_condition["operator"] != "=":
         return candidates
 
-    left_table, left_attribute, right_table, right_attribute = orient_edge_between_plans(edge, left_plan["tables"], right_plan["tables"])
+    left_table, left_attribute, right_table, right_attribute = orient_join_condition_between_inputs(join_condition, left_input["tables"], right_input["tables"])
     if buffer_blocks >= 3:
         left_name = qualified_name(left_table, left_attribute)
         right_name = qualified_name(right_table, right_attribute)
-        left_sort_cost = 0 if left_plan["sorted_on"] == left_name and left_plan["sorted_direction"] == "ASC" else calculate_sort_cost(left_plan["blocks"], buffer_blocks)
-        right_sort_cost = 0 if right_plan["sorted_on"] == right_name and right_plan["sorted_direction"] == "ASC" else calculate_sort_cost(right_plan["blocks"], buffer_blocks)
-        merge_cost = left_sort_cost + right_sort_cost + left_plan["blocks"] + right_plan["blocks"]
+        left_sort_cost = 0 if left_input["sorted_on"] == left_name and left_input["sorted_direction"] == "ASC" else calculate_sort_cost(left_input["blocks"], buffer_blocks)
+        right_sort_cost = 0 if right_input["sorted_on"] == right_name and right_input["sorted_direction"] == "ASC" else calculate_sort_cost(right_input["blocks"], buffer_blocks)
+        merge_cost = left_sort_cost + right_sort_cost + left_input["blocks"] + right_input["blocks"]
         if not math.isinf(merge_cost):
             candidates.append({"algorithm": "MERGE_JOIN", "algorithm_cost": merge_cost, "left_sort_cost": left_sort_cost, "right_sort_cost": right_sort_cost, "outer": left_label, "inner": right_label})
 
-    hash_details = hash_join_details(left_plan["blocks"], right_plan["blocks"], buffer_blocks)
+    hash_details = hash_join_details(left_input["blocks"], right_input["blocks"], buffer_blocks)
     if hash_details is not None:
-        candidates.append({"algorithm": "HASH_JOIN", "algorithm_cost": hash_details["cost"], "partitions": hash_details["partitions"], "recursive": hash_details["recursive"], "build": left_label if left_plan["blocks"] <= right_plan["blocks"] else right_label, "probe": right_label if left_plan["blocks"] <= right_plan["blocks"] else left_label})
+        candidates.append({"algorithm": "HASH_JOIN", "algorithm_cost": hash_details["cost"], "partitions": hash_details["partitions"], "recursive": hash_details["recursive"], "build": left_label if left_input["blocks"] <= right_input["blocks"] else right_label, "probe": right_label if left_input["blocks"] <= right_input["blocks"] else left_label})
     return candidates
 
 
-def combine_intermediate_plans(left_plan, right_plan, edges, buffer_blocks):
-    primary_edge = edges[0]
-    if primary_edge["operator"] == "=":
-        left_table, left_attribute, right_table, right_attribute = orient_edge_between_plans(primary_edge, left_plan["tables"], right_plan["tables"])
+def combine_intermediate_plans(left_input, right_input, join_conditions, buffer_blocks):
+    primary_join_condition = join_conditions[0]
+    if primary_join_condition["operator"] == "=":
+        left_table, left_attribute, right_table, right_attribute = orient_join_condition_between_inputs(primary_join_condition, left_input["tables"], right_input["tables"])
         left_name = qualified_name(left_table, left_attribute)
         right_name = qualified_name(right_table, right_attribute)
-        result_rows = estimate_join_size(left_plan["rows"], right_plan["rows"], left_plan["distinct_values"][left_name], right_plan["distinct_values"][right_name])
+        result_rows = estimate_join_size(left_input["rows"], right_input["rows"], left_input["distinct_values"][left_name], right_input["distinct_values"][right_name])
     else:
-        result_rows = left_plan["rows"] * right_plan["rows"]
+        result_rows = left_input["rows"] * right_input["rows"]
 
-    rows_per_block = max(1, math.floor((left_plan["rows_per_block"] * right_plan["rows_per_block"]) / (left_plan["rows_per_block"] + right_plan["rows_per_block"])))
+    rows_per_block = max(1, math.floor((left_input["rows_per_block"] * right_input["rows_per_block"]) / (left_input["rows_per_block"] + right_input["rows_per_block"])))
     result_blocks = math.ceil(result_rows / rows_per_block)
-    distinct_values = dict(left_plan["distinct_values"])
-    distinct_values.update(right_plan["distinct_values"])
+    distinct_values = dict(left_input["distinct_values"])
+    distinct_values.update(right_input["distinct_values"])
     for name in distinct_values:
         distinct_values[name] = min(distinct_values[name], result_rows)
-    if primary_edge["operator"] == "=":
+    if primary_join_condition["operator"] == "=":
         joined_distinct = min(distinct_values[left_name], distinct_values[right_name], result_rows)
         distinct_values[left_name] = joined_distinct
         distinct_values[right_name] = joined_distinct
 
     combined = []
-    for candidate in intermediate_join_candidates(left_plan, right_plan, primary_edge, buffer_blocks):
+    for candidate in intermediate_join_candidates(left_input, right_input, primary_join_condition, buffer_blocks):
         operation = dict(candidate)
-        operation.update({"operation": "JOIN", "left_tables": sorted(left_plan["tables"]), "left_order": left_plan["order"], "right_table": "(" + ",".join(right_plan["order"]) + ")", "conditions": [primary_edge], "materialization_cost": result_blocks, "cost": candidate["algorithm_cost"] + result_blocks, "output_rows": result_rows, "output_blocks": result_blocks})
+        operation.update({"operation": "JOIN", "left_tables": sorted(left_input["tables"]), "left_order": left_input["order"], "right_table": "(" + ",".join(right_input["order"]) + ")", "conditions": [primary_join_condition], "materialization_cost": result_blocks, "cost": candidate["algorithm_cost"] + result_blocks, "output_rows": result_rows, "output_blocks": result_blocks})
         sorted_on = left_name if candidate["algorithm"] == "MERGE_JOIN" else None
         sorted_direction = "ASC" if candidate["algorithm"] == "MERGE_JOIN" else None
-        combined.append({"tables": left_plan["tables"] | right_plan["tables"], "order": left_plan["order"] + right_plan["order"], "rows": result_rows, "blocks": result_blocks, "rows_per_block": rows_per_block, "distinct_values": dict(distinct_values), "sorted_on": sorted_on, "sorted_direction": sorted_direction, "selection_conditions": [], "operations": left_plan["operations"] + right_plan["operations"] + [operation], "cost": left_plan["cost"] + right_plan["cost"] + operation["cost"]})
+        combined.append({"tables": left_input["tables"] | right_input["tables"], "order": left_input["order"] + right_input["order"], "rows": result_rows, "blocks": result_blocks, "rows_per_block": rows_per_block, "distinct_values": dict(distinct_values), "sorted_on": sorted_on, "sorted_direction": sorted_direction, "selection_conditions": [], "operations": left_input["operations"] + right_input["operations"] + [operation], "cost": left_input["cost"] + right_input["cost"] + operation["cost"]})
     return combined
 
 
-def update_distinct_values(left_plan, right_plan, edges, result_rows, new_table):
-    distinct_values = dict(left_plan["distinct_values"])
-    distinct_values.update(right_plan["distinct_values"])
+def update_distinct_values(left_input, right_input, join_conditions, result_rows, added_table_name):
+    distinct_values = dict(left_input["distinct_values"])
+    distinct_values.update(right_input["distinct_values"])
 
     for name in distinct_values:
         distinct_values[name] = min(distinct_values[name], result_rows)
 
-    for edge in edges:
-        if edge["operator"] != "=":
+    for join_condition in join_conditions:
+        if join_condition["operator"] != "=":
             continue
 
-        left_table, left_attribute, right_table, right_attribute = orient_edge(
-            edge, left_plan["tables"], new_table
+        left_table, left_attribute, right_table, right_attribute = orient_join_condition(
+            join_condition, left_input["tables"], added_table_name
         )
         left_name = qualified_name(left_table, left_attribute)
         right_name = qualified_name(right_table, right_attribute)
@@ -524,35 +535,37 @@ def update_distinct_values(left_plan, right_plan, edges, result_rows, new_table)
 
 
 def extend_plan_candidates(
-    schema, left_plan, right_plan, edges, new_table, buffer_blocks
+    schema, left_input, right_input, join_conditions, buffer_blocks
 ):
+    added_table_name = next(iter(right_input["tables"]))
+
     # Postavka ne trazi konjunkciju vise uslova spajanja.
-    primary_edge = edges[0]
-    used_edges = [primary_edge]
+    primary_join_condition = join_conditions[0]
+    used_join_conditions = [primary_join_condition]
     result_rows = estimate_result_rows(
-        left_plan, right_plan, used_edges, new_table
+        left_input, right_input, used_join_conditions, added_table_name
     )
     rows_per_block = max(
         1,
         math.floor(
             (
-                left_plan["rows_per_block"]
-                * right_plan["rows_per_block"]
+                left_input["rows_per_block"]
+                * right_input["rows_per_block"]
             )
             /
             (
-                left_plan["rows_per_block"]
-                + right_plan["rows_per_block"]
+                left_input["rows_per_block"]
+                + right_input["rows_per_block"]
             )
         ),
     )
     result_blocks = math.ceil(result_rows / rows_per_block)
 
     candidates = join_candidates(
-        schema, left_plan, right_plan, primary_edge, new_table, buffer_blocks
+        schema, left_input, right_input, primary_join_condition, buffer_blocks
     )
-    left_table, left_attribute, right_table, right_attribute = orient_edge(
-        primary_edge, left_plan["tables"], new_table
+    left_table, left_attribute, right_table, right_attribute = orient_join_condition(
+        primary_join_condition, left_input["tables"], added_table_name
     )
     extended_plans = []
 
@@ -561,18 +574,18 @@ def extend_plan_candidates(
             "absorbs_inner_selection", False
         )
         right_operations = (
-            [] if absorbs_inner_selection else right_plan["operations"]
+            [] if absorbs_inner_selection else right_input["operations"]
         )
-        right_cost = 0 if absorbs_inner_selection else right_plan["cost"]
+        right_cost = 0 if absorbs_inner_selection else right_input["cost"]
 
         operation = dict(candidate)
         operation.update(
             {
                 "operation": "JOIN",
-                "left_tables": sorted(left_plan["tables"]),
-                "left_order": left_plan["order"],
-                "right_table": new_table,
-                "conditions": used_edges,
+                "left_tables": sorted(left_input["tables"]),
+                "left_order": left_input["order"],
+                "right_table": added_table_name,
+                "conditions": used_join_conditions,
                 "materialization_cost": result_blocks,
                 "cost": candidate["algorithm_cost"] + result_blocks,
                 "output_rows": result_rows,
@@ -588,20 +601,20 @@ def extend_plan_candidates(
 
         extended_plans.append(
             {
-                "tables": left_plan["tables"] | right_plan["tables"],
-                "order": left_plan["order"] + [new_table],
+                "tables": left_input["tables"] | right_input["tables"],
+                "order": left_input["order"] + [added_table_name],
                 "rows": result_rows,
                 "blocks": result_blocks,
                 "rows_per_block": rows_per_block,
                 "distinct_values": update_distinct_values(
-                    left_plan, right_plan, used_edges, result_rows, new_table
+                    left_input, right_input, used_join_conditions, result_rows, added_table_name
                 ),
                 "sorted_on": sorted_on,
                 "sorted_direction": sorted_direction,
-                "operations": left_plan["operations"]
+                "operations": left_input["operations"]
                 + right_operations
                 + [operation],
-                "cost": left_plan["cost"]
+                "cost": left_input["cost"]
                 + right_cost
                 + operation["cost"],
             }
@@ -611,7 +624,7 @@ def extend_plan_candidates(
 
 
 def enumerate_complete_join_plans(
-    schema, from_tables, selection_conditions, join_edges
+    schema, from_tables, selection_conditions, join_conditions
 ):
     grouped_conditions = {table_name: [] for table_name in from_tables}
     for table_name, conditions in selection_conditions.items():
@@ -629,25 +642,18 @@ def enumerate_complete_join_plans(
 
     complete_plans = []
     buffer_blocks = schema["bufferBlocks"]
+    table_orders = list(permutations(from_tables))
 
-    for order in itertools.permutations(from_tables):
+    for order in table_orders:
         current_plans = [copy.deepcopy(base_plans[order[0]])]
 
-        for new_table in order[1:]:
-            edges = find_connecting_edges(
-                join_edges, current_plans[0]["tables"], new_table
+        for added_table_name in order[1:]:
+            applicable_join_conditions = find_connecting_join_conditions(
+                join_conditions, current_plans[0]["tables"], added_table_name
             )
-            if not edges:
-                # Vise tabela bez uslova spajanja predstavlja kartezijanski proizvod.
-                edges = [
-                    {
-                        "left_table": sorted(current_plans[0]["tables"])[0],
-                        "left_attribute": None,
-                        "right_table": new_table,
-                        "right_attribute": None,
-                        "operator": "CROSS",
-                    }
-                ]
+            if not applicable_join_conditions:
+                current_plans = []
+                break
 
             next_plans = []
             for current in current_plans:
@@ -655,9 +661,8 @@ def enumerate_complete_join_plans(
                     extend_plan_candidates(
                         schema,
                         current,
-                        copy.deepcopy(base_plans[new_table]),
-                        edges,
-                        new_table,
+                        copy.deepcopy(base_plans[added_table_name]),
+                        applicable_join_conditions,
                         buffer_blocks,
                     )
                 )
@@ -670,14 +675,22 @@ def enumerate_complete_join_plans(
         for partner in from_tables[1:]:
             left_tables = [first_table, partner]
             right_tables = [table_name for table_name in from_tables if table_name not in left_tables]
-            connecting_edges = find_edges_between_plans(join_edges, set(left_tables), set(right_tables))
-            if not connecting_edges:
+            connecting_join_conditions = find_join_conditions_between_inputs(join_conditions, set(left_tables), set(right_tables))
+            if not connecting_join_conditions:
                 continue
-            left_plans = enumerate_complete_join_plans(schema, left_tables, {table_name: grouped_conditions[table_name] for table_name in left_tables}, join_edges)
-            right_plans = enumerate_complete_join_plans(schema, right_tables, {table_name: grouped_conditions[table_name] for table_name in right_tables}, join_edges)
-            for left_plan in left_plans:
-                for right_plan in right_plans:
-                    complete_plans.extend(combine_intermediate_plans(left_plan, right_plan, connecting_edges, buffer_blocks))
+            left_pair_conditions = find_join_conditions_between_inputs(
+                join_conditions, {left_tables[0]}, {left_tables[1]}
+            )
+            right_pair_conditions = find_join_conditions_between_inputs(
+                join_conditions, {right_tables[0]}, {right_tables[1]}
+            )
+            if not left_pair_conditions or not right_pair_conditions:
+                continue
+            left_inputs = enumerate_complete_join_plans(schema, left_tables, {table_name: grouped_conditions[table_name] for table_name in left_tables}, join_conditions)
+            right_inputs = enumerate_complete_join_plans(schema, right_tables, {table_name: grouped_conditions[table_name] for table_name in right_tables}, join_conditions)
+            for left_input in left_inputs:
+                for right_input in right_inputs:
+                    complete_plans.extend(combine_intermediate_plans(left_input, right_input, connecting_join_conditions, buffer_blocks))
 
     if not complete_plans:
         raise ValueError(
@@ -775,10 +788,10 @@ def add_order_by_and_projection(plan, query, from_tables, table_attributes, sche
 
 
 def choose_complete_plan(
-    schema, query, grouped_selections, join_edges, table_attributes
+    schema, query, grouped_selections, join_conditions, table_attributes
 ):
     join_plans = enumerate_complete_join_plans(
-        schema, query["from"], grouped_selections, join_edges
+        schema, query["from"], grouped_selections, join_conditions
     )
     complete_plans = [
         add_order_by_and_projection(
