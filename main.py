@@ -7,7 +7,12 @@ from optimizer import choose_complete_plan
 
 
 def display_cost(value):
-    return math.floor(value + 0.5)
+    rounded_value = round(value, 1)
+
+    if rounded_value == int(rounded_value):
+        return int(rounded_value)
+
+    return rounded_value
 
 
 ALGORITHM_NAMES = {
